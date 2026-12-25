@@ -379,6 +379,18 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             // keep any file-cache requirement beyond it.
             const uint64_t beside = homes_room(main_homes);
             tier_extra = unified ? (keep > beside ? keep - beside : 0) : keep;
+            if (const char* fc_env = std::getenv("BASALT_FILE_CACHE_MIB"); fc_env && fc_env[0] != '\0') {
+                char* end = nullptr;
+                const long long mib = std::strtoll(fc_env, &end, 10);
+                if (end != fc_env && *end == '\0' && mib >= 0) {
+                    const uint64_t cap_bytes = (uint64_t) mib << 20;
+                    if (cap_bytes < tier_extra) {
+                        basalt::log::info("basalt generate", "BASALT_FILE_CACHE_MIB=%lld caps file-cache keep from %.1f GiB to %.1f GiB",
+                                          mib, (double) tier_extra / 1073741824.0, (double) cap_bytes / 1073741824.0);
+                        tier_extra = cap_bytes;
+                    }
+                }
+            }
         }
         // On unified memory, when experts spill to the file and the caller fetches misses through fetch()/await_fetch()
         // (!keep_homes) without an explicit RAM tier cap, stream file misses through a small shared device-accessible
