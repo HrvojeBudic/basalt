@@ -568,9 +568,9 @@ void pretok_cased(const char* text, size_t size, std::vector<size_t>& ends, cons
                 const uint32_t c = decode_cp(s, size, q, len);
                 return table[c] & kNumber ? q + len : 0;
             };
-            int take = 3;
+            int take = how.single_digit ? 1 : 3;
             // After the leading 1-3 digits all remaining groups in this run have length three.
-            if (how.right_digits && pos >= digit_end) {
+            if (!how.single_digit && how.right_digits && pos >= digit_end) {
                 digit_end = cur.next;
                 size_t run = 1;
                 while (size_t next = next_digit(digit_end)) {

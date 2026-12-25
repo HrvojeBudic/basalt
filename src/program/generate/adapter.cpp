@@ -453,6 +453,8 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.kv_host_vmm_auto = o.kv_host_vmm_auto;
     lreq.mmap_experts = o.mmap_experts;
     lreq.kv = o.kv;
+    lreq.dory_loops = o.dory_loops;
+    lreq.dory_kv_mode = o.dory_kv_mode;
     lreq.adapters = o.adapters;
     lreq.ple_io = o.ple_io;
     lreq.ple_row_cache = o.engram_cache_rows;

@@ -291,6 +291,8 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     }
     // the flags of several models that the common options hold: the table names the models that take each
     case Flag::kv: o.kv = text; break;
+    case Flag::dory_loops: o.dory_loops = (int) v.number; break;
+    case Flag::dory_kv_mode: o.dory_kv_mode = text; break;
     case Flag::kv_resident: {
         const std::string val = args.next(row.name);
         if (val == "host" || val == "auto") {

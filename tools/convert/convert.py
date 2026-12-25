@@ -698,8 +698,9 @@ def main():
                          "rel, sink) as BF16 instead of Q8_0, so the pack carries the trunk losslessly; decode then "
                          "reads twice the trunk bytes")
     ap.add_argument("--head", choices=("fp8", "nvfp4"),
-                    help="with a qwen35 --checkpoint whose head is BF16: round it to FP8 rows with a scale per row "
-                         "(default) or to NVFP4")
+                    help="with a qwen35 or dory2 --checkpoint: head precision (fp8 per-row or nvfp4)")
+    ap.add_argument("--quant", choices=("bf16", "fp8", "nvfp4"),
+                    help="with a dory2 --checkpoint: weight precision for projections (default fp8)")
     ap.add_argument("--mlp-nvfp4", action="store_true",
                     help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8)")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
@@ -889,6 +890,12 @@ def main():
             ap.error("--experts-mxfp8 goes with a gemma4 or Qwen4 MoE checkpoint")
         if a.mlp_nvfp4 and checkpoint_model_type(Path(a.checkpoint)) not in ("gemma4", "gemma4_unified"):
             ap.error("--mlp-nvfp4 goes with a gemma4 --checkpoint")
+        if checkpoint_model_type(Path(a.checkpoint)) == "dory2":
+            if a.drafter or a.dflash2 or a.trunk or a.mlp_nvfp4 or a.experts_mxfp8:
+                ap.error("a dory2 --checkpoint takes only --out, --quant, --head, --name, --workers and --force")
+            import checkpoint_dory2 as D2
+            D2.build(a, Job, fingerprint, die)
+            return
         if checkpoint_model_type(Path(a.checkpoint)) in ("gemma4", "gemma4_unified"):
             if a.head:
                 ap.error("--head goes with a qwen35 checkpoint")

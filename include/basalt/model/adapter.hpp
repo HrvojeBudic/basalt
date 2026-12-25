@@ -126,6 +126,8 @@ struct LoadRequest {
     bool kv_host_vmm_auto = false;    ///< --kv-resident auto: keep as many global KV layers in VRAM as fit, spill overflow to host VMM
     bool mmap_experts = false;        ///< --mmap-experts: keep VRAM homes pinned, back off-card experts via mmap
     std::string kv;                   ///< --kv: the KV storage as the model names it, checked by its flags (empty: default)
+    int dory_loops = 2;               ///< --dory-loops: Dory 2.0 recurrence loop count (1..4)
+    std::string dory_kv_mode = "last_loop"; ///< --dory-kv-mode: Dory 2.0 KV mode ("last_loop" or "per_loop")
     std::string ple_io = "direct";    ///< --ple-io: n-gram table read mode ("direct" or "ram")
     int64_t ple_row_cache = 1048576;  ///< --ple-row-cache: fetched n-gram rows (0: off)
     RopeFlags rope;                   ///< the rope scaling flags, for a model that takes them (rope_flags.hpp)
