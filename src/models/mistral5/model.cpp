@@ -35,6 +35,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <iterator>
 
 namespace basalt::models::mistral5 {
@@ -98,9 +99,16 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
         one_each += aligned;
     }
     // One text session budgets the full KV beside homes. The image encoder can borrow copies, never fixed homes.
-    if (req.vision || z.slots > 1 || req.gpus.cards.size() > 1 ||
-        core::policy::staging_possible(free_b, one_each, 2 * z.slot, g.n_expert))
+    // Opt-in BASALT_MISTRAL5_DECODE_PRIORITY=1 skips the ~5.3 GiB prompt-staging reserve on single-GPU text loads so
+    // maximum routed experts keep permanent VRAM homes (long prompts fall back to decode windows).
+    const char* dp_env = std::getenv("BASALT_MISTRAL5_DECODE_PRIORITY");
+    const bool decode_priority = dp_env && dp_env[0] == '1' && dp_env[1] == '\0';
+    if (decode_priority && !req.vision && z.slots <= 1 && req.gpus.cards.size() <= 1) {
+        z.prompt_room = 0;
+    } else if (req.vision || z.slots > 1 || req.gpus.cards.size() > 1 ||
+               core::policy::staging_possible(free_b, one_each, 2 * z.slot, g.n_expert)) {
         z.prompt_room = PromptPath::reserve_bytes(g, context);
+    }
     return z;
 }
 
