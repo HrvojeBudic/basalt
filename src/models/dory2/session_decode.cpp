@@ -163,26 +163,62 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     }
 
     const Geometry& g = m_.geo();
-    const size_t sf = g.ssm_floats_per_layer();
-    const size_t cf = g.conv_floats_per_layer();
+    // Fast path: GPU-chained k-step 1-loop draft in ONE CapturedGraph and ONE cudaStreamSynchronize!
+    if (draws_.bias() == nullptr) {
+        int32_t pos_arr[kMaxWindow];
+        for (int i = 0; i < k; ++i) pos_arr[i] = (int32_t) (pos + i);
+        if (cudaMemcpyAsync(draft_tok_d_, &anchor, 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+            cudaMemcpyAsync(draft_pos_d_, pos_arr, (size_t) k * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+            return {model::Status::Error, "dory2 draft_begin: failed to stage chain inputs"};
+        }
+        auto launch_chain = [&]() {
+            for (int i = 0; i < k; ++i) {
+                run_forward_body_ptrs(draft_tok_d_ + i, draft_pos_d_ + i, 1, 1, true, true, true, i);
+                if (!kernels::sample_greedy_top_prob(logits_, 1, g.n_vocab, nullptr,
+                                                     draft_tok_d_ + (i + 1), draft_prob_d_ + i, stream_)) {
+                    kernels::SamplerParams gp;
+                    gp.greedy = true;
+                    kernels::sample_tokens(logits_, 1, g.n_vocab, nullptr, 0, gp, draft_tok_d_ + (i + 1), stream_);
+                    kernels::row_top_prob(logits_, 1, g.n_vocab, draft_tok_d_ + (i + 1), draft_prob_d_ + i, stream_);
+                }
+            }
+        };
+        GraphEntry& entry = draft_chain_graphs_[k];
+        if (entry.graph.valid()) {
+            if (!entry.graph.launch(stream_, err)) return {model::Status::Error, err};
+        } else if (!entry.warmed) {
+            launch_chain();
+            entry.warmed = true;
+        } else {
+            if (!entry.graph.begin(stream_, err)) return {model::Status::Error, err};
+            launch_chain();
+            if (!entry.graph.end(stream_, err)) return {model::Status::Error, err};
+            if (!entry.graph.launch(stream_, err)) return {model::Status::Error, err};
+        }
+        cudaMemcpyAsync(draft_ids_h_, draft_tok_d_ + 1, (size_t) k * 4, cudaMemcpyDeviceToHost, stream_);
+        cudaMemcpyAsync(draft_conf_h_, draft_prob_d_, (size_t) k * 4, cudaMemcpyDeviceToHost, stream_);
+        if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+            return {model::Status::Error, "dory2 draft_begin chain CUDA error"};
+        }
+        for (int i = 0; i < k; ++i) {
+            draft_ids_.push_back(draft_ids_h_[i]);
+            draft_conf_.push_back(std::clamp(draft_conf_h_[i], 0.0f, 1.0f));
+        }
+        return {};
+    }
+
+    // Fallback path when request carries logit_bias
     int32_t cur_tok = anchor;
     for (int i = 0; i < k; ++i) {
         const int32_t p = (int32_t) (pos + i);
-        // Run 1-loop captured draft step (save_snaps=false), then snapshot live draft state into slot i.
-        if (!run_forward(&cur_tok, &p, 1, 1, true, true, false, true, err)) {
+        if (!run_forward(&cur_tok, &p, 1, 1, true, true, true, false, err, i)) {
             return {model::Status::Error, err};
-        }
-        for (auto& slot : gdp_draft_) {
-            copy_f32(slot.ssm_snaps + (size_t) i * sf, slot.ssm, sf, stream_);
-            copy_f32(slot.conv_snaps + (size_t) i * cf, slot.conv, cf, stream_);
         }
         kernels::SamplerParams gp;
         gp.greedy = true;
         gp.logit_bias = draws_.bias();
-        if (!kernels::sample_greedy_top_prob(logits_, 1, g.n_vocab, nullptr, draft_pick_d_, draft_prob_d_, stream_)) {
-            kernels::sample_tokens(logits_, 1, g.n_vocab, nullptr, 0, gp, draft_pick_d_, stream_);
-            kernels::row_top_prob(logits_, 1, g.n_vocab, draft_pick_d_, draft_prob_d_, stream_);
-        }
+        kernels::sample_tokens(logits_, 1, g.n_vocab, nullptr, 0, gp, draft_pick_d_, stream_);
+        kernels::row_top_prob(logits_, 1, g.n_vocab, draft_pick_d_, draft_prob_d_, stream_);
         cudaMemcpyAsync(draft_ids_h_ + i, draft_pick_d_, 4, cudaMemcpyDeviceToHost, stream_);
         cudaMemcpyAsync(draft_conf_h_ + i, draft_prob_d_, 4, cudaMemcpyDeviceToHost, stream_);
         if (cudaStreamSynchronize(stream_) != cudaSuccess) {

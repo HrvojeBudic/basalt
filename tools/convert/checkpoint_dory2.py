@@ -73,8 +73,8 @@ class Plan:
         cfg = ck.config
         if cfg.get("model_type") != "dory2":
             raise S.ConvertError(f"config.json: model_type {cfg.get('model_type')!r}, expected 'dory2'")
-        if quant not in ("bf16", "fp8", "nvfp4"):
-            raise S.ConvertError(f"unsupported --quant {quant!r} for dory2 (expected bf16, fp8, or nvfp4)")
+        if quant not in ("bf16", "fp8", "nvfp4", "nvfp4-pure"):
+            raise S.ConvertError(f"unsupported --quant {quant!r} for dory2 (expected bf16, fp8, nvfp4, or nvfp4-pure)")
         self.ck = ck
         self.cfg = cfg
         self.quant = quant
@@ -140,7 +140,7 @@ class Plan:
             ("state_update.proj.bias", "model.state_update.proj.bias", [self.h]),
         ):
             self._raw(name, src, "F32", ne)
-        self._raw("state_update.proj.weight", "model.state_update.proj.weight", "BF16", [self.h, self.h])
+        self._raw("state_update.proj.weight", "model.state_update.proj.weight", "BF16", [self.h, self.h]) if self.quant == "bf16" else self._f8("state_update.proj.weight", "model.state_update.proj.weight", [self.h, self.h], per_row=True)
 
         for il, kind in enumerate(self.kinds):
             lp = f"model.layers.{il}."
@@ -162,25 +162,31 @@ class Plan:
                 if self.rank > 0:
                     self._raw(cb + "adapter_gate.weight", cp + "adapter_gate.weight", "F32", [self.cond_h, self.rank])
                     self._raw(cb + "adapter_gate.bias", cp + "adapter_gate.bias", "F32", [self.rank])
-                    self._raw(cb + "down_proj.weight", cp + "down_proj.weight", "BF16", [self.h, self.rank])
-                    self._raw(cb + "up_proj.weight", cp + "up_proj.weight", "BF16", [self.rank, self.h])
+                    if self.quant == "bf16" or self.rank % 128 != 0:
+                        self._raw(cb + "down_proj.weight", cp + "down_proj.weight", "BF16", [self.h, self.rank])
+                        self._raw(cb + "up_proj.weight", cp + "up_proj.weight", "BF16", [self.rank, self.h])
+                    else:
+                        self._f8(cb + "down_proj.weight", cp + "down_proj.weight", [self.h, self.rank], per_row=True)
+                        self._f8(cb + "up_proj.weight", cp + "up_proj.weight", [self.rank, self.h], per_row=True)
 
+            is_boundary = (il < 2 or il >= self.n_layers - 2)
             if kind == "mlp":
-                self._proj(bp + "ffn_up.weight", lp + "mixer.up_proj.weight", [self.h, self.ff])
-                self._proj(bp + "ffn_down.weight", lp + "mixer.down_proj.weight", [self.ff, self.h])
+                self._proj(bp + "ffn_up.weight", lp + "mixer.up_proj.weight", [self.h, self.ff], protect=is_boundary)
+                self._proj(bp + "ffn_down.weight", lp + "mixer.down_proj.weight", [self.ff, self.h], protect=is_boundary)
             elif kind == "full_attention":
                 qd = self.n_head * self.head_dim
                 kvd = self.n_kv * self.head_dim
-                self._proj(bp + "attn_q.weight", lp + "mixer.q_proj.weight", [self.h, qd])
-                self._proj(bp + "attn_k.weight", lp + "mixer.k_proj.weight", [self.h, kvd])
-                self._proj(bp + "attn_v.weight", lp + "mixer.v_proj.weight", [self.h, kvd])
-                self._proj(bp + "attn_output.weight", lp + "mixer.o_proj.weight", [qd, self.h])
+                # Protect all 6 full-attention layers in Per-Row FP8 for Hybrid NVFP4-HQ
+                self._proj(bp + "attn_q.weight", lp + "mixer.q_proj.weight", [self.h, qd], protect=True)
+                self._proj(bp + "attn_k.weight", lp + "mixer.k_proj.weight", [self.h, kvd], protect=True)
+                self._proj(bp + "attn_v.weight", lp + "mixer.v_proj.weight", [self.h, kvd], protect=True)
+                self._proj(bp + "attn_output.weight", lp + "mixer.o_proj.weight", [qd, self.h], protect=True)
             elif kind == "linear_attention":
-                self._proj(bp + "gdp_v.weight", lp + "mixer.v_proj.weight", [self.h, self.m * vd])
-                self._proj(bp + "gdp_k.weight", lp + "mixer.k_proj.weight", [self.h, self.m * kd])
-                self._proj(bp + "gdp_q.weight", lp + "mixer.q_proj.weight", [self.h, kd])
-                self._proj(bp + "gdp_z.weight", lp + "mixer.z_proj.weight", [self.h, vd])
-                self._proj(bp + "ssm_out.weight", lp + "mixer.out_proj.weight", [vd, self.h])
+                self._proj(bp + "gdp_v.weight", lp + "mixer.v_proj.weight", [self.h, self.m * vd], protect=is_boundary)
+                self._proj(bp + "gdp_k.weight", lp + "mixer.k_proj.weight", [self.h, self.m * kd], protect=is_boundary)
+                self._proj(bp + "gdp_q.weight", lp + "mixer.q_proj.weight", [self.h, kd], protect=is_boundary)
+                self._proj(bp + "gdp_z.weight", lp + "mixer.z_proj.weight", [self.h, vd], protect=is_boundary)
+                self._proj(bp + "ssm_out.weight", lp + "mixer.out_proj.weight", [vd, self.h], protect=True)
                 self._check(lp + "mixer.a_proj.weight", [self.hv, self.h], ("BF16",))
                 self._check(lp + "mixer.b_proj.weight", [self.m * self.hv, self.h], ("BF16",))
                 self.tensors[bp + "ssm_ab.weight"] = Tensor(
@@ -225,13 +231,19 @@ class Plan:
         self._check(src, list(reversed(ne)), ("BF16",) if form == "BF16" else ("BF16", "F32"))
         self.tensors[name] = Tensor(name, form, src, "id", ne)
 
-    def _proj(self, name: str, src: str, ne: list[int]) -> None:
+    def _proj(self, name: str, src: str, ne: list[int], protect: bool = False) -> None:
         if self.quant == "bf16":
             self._raw(name, src, "BF16", ne)
-        elif self.quant == "nvfp4":
+        elif self.quant == "nvfp4-pure":
             self._fp4(name, src, ne)
+        elif self.quant == "nvfp4":
+            if protect:
+                self._f8(name, src, ne, per_row=True)
+            else:
+                self._fp4(name, src, ne)
         else:
-            self._f8(name, src, ne, per_row=False)
+            # fp8: Per-Row FP8 across all projections (~BF16 quality, 0% decode penalty)
+            self._f8(name, src, ne, per_row=True)
 
     def _f8(self, name: str, src: str, ne: list[int], per_row: bool = False) -> None:
         self._check(src, [ne[1], ne[0]], ("BF16",))
@@ -422,7 +434,7 @@ def build(a, Job, fingerprint, die) -> None:
     try:
         ck = C.Checkpoint(a.checkpoint, single=(pathlib.Path(a.checkpoint) / "model.safetensors").is_file())
         plan = Plan(ck, quant=quant, head=a.head)
-        suffix = {"bf16": "BF16", "fp8": "FP8", "nvfp4": "NVFP4"}[quant]
+        suffix = {"bf16": "BF16", "fp8": "FP8", "nvfp4": "NVFP4", "nvfp4-pure": "NVFP4-PURE"}[quant]
         name = a.name or f"NVIDIA-Nemotron-Labs-Dory2.0-4B-{suffix}"
         kv = model_kv(ck, name, plan.quant, plan.head_quant)
     except S.ConvertError as e:

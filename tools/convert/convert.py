@@ -699,7 +699,7 @@ def main():
                          "reads twice the trunk bytes")
     ap.add_argument("--head", choices=("fp8", "nvfp4"),
                     help="with a qwen35 or dory2 --checkpoint: head precision (fp8 per-row or nvfp4)")
-    ap.add_argument("--quant", choices=("bf16", "fp8", "nvfp4"),
+    ap.add_argument("--quant", choices=("bf16", "fp8", "nvfp4", "nvfp4-pure"),
                     help="with a dory2 --checkpoint: weight precision for projections (default fp8)")
     ap.add_argument("--mlp-nvfp4", action="store_true",
                     help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8)")

@@ -87,11 +87,13 @@ private:
     void linear3(const Mat& m0, const Mat& m1, const Mat& m2, const uint16_t* act_bf16, const float* act_f32,
                  int rows, float* y0, int64_t ld0, float* y1, int64_t ld1, float* y2, int64_t ld2);
     void run_layer(int il, int num_loops, int step, bool is_draft, int rows,
-                   float* hidden, bool save_snaps);
+                   float* hidden, bool save_snaps, int snap_slot, bool pre_normed, bool defer_res_add);
+    void run_forward_body_ptrs(const int32_t* tok_ptr, const int32_t* pos_ptr, int rows,
+                               int num_loops, bool is_draft, bool want_head, bool save_snaps, int snap_slot);
     void run_forward_body(int rows, int num_loops, bool is_draft, bool want_head, bool save_snaps);
     bool run_forward(const int32_t* tok_ids, const int32_t* pos_ids, int rows,
                      int num_loops, bool is_draft, bool want_head, bool save_snaps,
-                     bool use_graph, std::string& err);
+                     bool use_graph, std::string& err, int snap_slot = 0);
 
     Dory2Model& m_;
     cudaStream_t stream_ = nullptr;
@@ -167,6 +169,9 @@ private:
     void* pf_fp8_act_ = nullptr;
     void* pf_fp4_act_ = nullptr;
     float* pf_fp4_gs_ = nullptr;
+    float* attn_split_m_ = nullptr;     // [4][n_head][kAttnSplits]
+    float* attn_split_l_ = nullptr;     // [4][n_head][kAttnSplits]
+    float* attn_split_acc_ = nullptr;   // [4][n_head][kAttnSplits][128]
     kernels::wgemm::Workspace ws_{};
 
     // Draft scratch
@@ -209,6 +214,7 @@ private:
         core::CapturedGraph graph;
     };
     std::map<GraphKey, GraphEntry> graphs_;
+    std::map<int, GraphEntry> draft_chain_graphs_;
 
     std::vector<int32_t> history_host_;
     std::vector<void*> dev_allocs_;

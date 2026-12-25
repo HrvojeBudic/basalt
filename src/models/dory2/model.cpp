@@ -148,11 +148,21 @@ bool Dory2Model::load_mat(const std::string& name, int64_t rows, int64_t K, Mat&
 
     if (ref->type == kTypeF8 || ref->type == kTypeNvfp4Planes) {
         const std::string sname = name.substr(0, name.size() - 7) + ".scale";
-        const int64_t sn = per_row ? rows : 1;
-        const float* sc = load_f32(sname, sn, reads, file_idx, err);
+        const TensorRef* sref = pack_.find(sname);
+        if (!sref || sref->type != kTypeF32) {
+            err = "dory2: missing F32 scale tensor '" + sname + "'";
+            return false;
+        }
+        const bool is_per_row = (sref->bytes == (uint64_t) rows * 4);
+        if (!is_per_row && sref->bytes != 4) {
+            err = "dory2: unexpected scale tensor size for '" + sname + "'";
+            return false;
+        }
+        const float* sc = load_f32(sname, is_per_row ? rows : 1, reads, file_idx, err);
         if (!sc) return false;
-        if (per_row) out.row_scales = sc;
+        if (is_per_row) out.row_scales = sc;
         else out.scale = sc;
+        (void) per_row;
     }
     return true;
 }

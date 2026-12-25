@@ -1,4 +1,4 @@
-// include/basalt/models/dory2/kernels.hpp - Blackwell CUDA kernels for Dory 2.0 (looped hybrid GDP + NoPE GQA + ReLU^2 MLP).
+// include/basalt/models/dory2/kernels.hpp - Blackwell (sm_120) CUDA kernels for Dory 2.0 (PDL + fused + Split-K).
 #pragma once
 
 #include <cstddef>
@@ -9,6 +9,7 @@ namespace basalt::models::dory2 {
 enum class KvType : int { F16 = 0, F8 = 1 };
 
 inline size_t kv_elem_bytes(KvType kv) { return kv == KvType::F8 ? 1u : 2u; }
+inline constexpr int kAttnSplits = 8;
 
 /// Embed token ids [rows] from BF16 [n_vocab][H] into FP32 x [rows][H].
 void embed_rows(const uint16_t* embd, const int32_t* tok_ids, int rows, int H, float* x, void* stream);
@@ -17,6 +18,17 @@ void embed_rows(const uint16_t* embd, const int32_t* tok_ids, int rows, int H, f
 /// writes packed BF16 rows into act_bf16 [rows][H] and optional FP32 rows into y_f32 [rows][H].
 void norm_modulate_pack(const float* x, const float* norm_w, const float* scale, const float* shift,
                         float eps, int rows, int H, uint16_t* act_bf16, float* y_f32, void* stream);
+
+/// Fused residual gate add + next layer RMSNorm + optional FiLM modulation + BF16 pack:
+///   x += branch * (prev_gate ? prev_gate[h] : 1.0f)
+///   y = RMSNorm(x, next_norm_w, eps) * (next_scale ? next_scale[h] : 1.0f) + (next_shift ? next_shift[h] : 0.0f)
+/// Writes x in place, act_bf16 (if non-null), and y_f32 (if non-null) in ONE launch.
+void residual_gate_norm_modulate_pack(float* x, const float* branch, const float* prev_gate,
+                                      const float* next_norm_w, const float* next_scale, const float* next_shift,
+                                      float eps, int rows, int H, uint16_t* act_bf16, float* y_f32, void* stream);
+
+/// Multiply each output row y[t, r] by row_scales[r] (used after prefill::fp8::gemm for per-row FP8 weights).
+void mul_row_scales(float* y, const float* row_scales, int rows, int cols, int64_t ld_y, void* stream);
 
 /// Pack FP32 [rows][H] directly into BF16 [rows][H].
 void pack_bf16(const float* x, int rows, int H, uint16_t* act_bf16, void* stream);
@@ -53,30 +65,20 @@ void state_update_exit(float* state, const float* cur, const float* proj, const 
                        const float* base_alpha_raw, const float* exit_gate,
                        int rows, int H, void* stream);
 
-/// Copy FP32 [rows][H] dst = src.
+/// Copy FP32 [count] dst = src.
 void copy_f32(float* dst, const float* src, size_t count, void* stream);
 
 /// Causal depthwise conv1d (kernel_dim=4) + SiLU over mixed [rows][C] (C = 11264).
-/// conv_w: tap-major F32 [4][C]; conv_state: F32 [3][C] (updated in place to post-window state).
-/// conv_snaps (optional): F32 [rows][3][C] post-step state snapshot per row for speculative rollback.
 void gdp_conv1d_silu(const float* mixed, const float* conv_w, float* conv_state,
                      int rows, int C, float* conv_out, float* conv_snaps, void* stream);
 
 /// Multi-Householder Gated DeltaProduct recurrence (Dory 2.0: hv=96, hk=8, sk=64, sv=32, m=3).
-/// conv_out: F32 [rows][m*vd + (m+1)*kd] = [v_0..v_{m-1} | k_0..k_{m-1} | q].
-/// ab: F32 [rows][(m+1)*hv] = [a (hv) | b_0..b_{m-1} (m*hv)].
-/// ssm_a: F32 [hv] (= -exp(A_log)), dt_bias: F32 [hv].
-/// ssm_state: F32 [hv][sv][sk] (updated in place).
-/// state_snaps (optional): F32 [rows][hv][sv][sk] post-step state snapshot per row.
-/// gdp_out: F32 [rows][hv * sv].
 void gdp_recurrence(const float* conv_out, const float* ab, const float* ssm_a, const float* dt_bias,
                     float* ssm_state, int rows, int hk, int hv, int sk, int sv, int m,
                     float* gdp_out, float* state_snaps, void* stream);
 
 /// Gated Group RMSNorm (norm_before_gate=False):
-///   y = o * silu(z)
-///   out = RMSNorm_group(y, eps) * norm_w
-/// Packs directly into BF16 act_bf16 [rows][vd] (or FP32 out_f32 if non-null).
+///   y = o * silu(z); out = RMSNorm_group(y, eps) * norm_w
 void gated_group_rms_norm_pack(const float* gdp_out, const float* z, const float* norm_w,
                                float eps, int rows, int vd, int hk,
                                uint16_t* act_bf16, float* out_f32, void* stream);
@@ -86,10 +88,11 @@ void nope_gqa_write_kv(const float* k, const float* v, const int32_t* pos, int r
                        int n_kv, int hd, void* k_cache, void* v_cache, KvType kv_type, void* stream);
 
 /// Causal NoPE Grouped-Query Attention (H=24, n_kv=8, hd=128, scale = 1/sqrt(hd)).
-/// Writes output into BF16 act_bf16 [rows][H * hd] (or FP32 out_f32 if non-null).
+/// When split_m/split_l/split_acc are non-null and rows <= 4, uses FlashDecoding multi-block Split-K (kAttnSplits).
 void nope_gqa_attn(const float* q, const int32_t* pos, int rows, int n_head, int n_kv, int hd,
                    const void* k_cache, const void* v_cache, KvType kv_type,
-                   uint16_t* act_bf16, float* out_f32, void* stream);
+                   uint16_t* act_bf16, float* out_f32, void* stream,
+                   float* split_m = nullptr, float* split_l = nullptr, float* split_acc = nullptr);
 
 /// Copy/restore GDP and conv states for speculative rollback or draft sync.
 void copy_gdp_state(float* dst_ssm, const float* src_ssm, float* dst_conv, const float* src_conv,

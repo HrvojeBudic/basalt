@@ -39,7 +39,7 @@ public:
 
     int max_slots() const override { return 1; }
     program::GpuModes gpu_modes() const override { return {0, 0, 0}; }
-    model::KvFormats kv_formats() const override { return {{"fp8"}, {"fp16"}}; }
+    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}}; }
 
     int planned_spec(const program::CommonOptions& o) const override {
         if (o.spec_given) return o.spec >= 2 ? std::min(o.spec, kMaxWindow) : 0;
@@ -49,7 +49,7 @@ public:
     }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        if (o.kv.empty()) o.kv = "fp8";
+        if (o.kv.empty()) o.kv = "fp16";
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt dory2")) return code;
         if (o.dory_loops < 1 || o.dory_loops > 4) {
             basalt::log::error("basalt dory2", "--dory-loops %d: must be 1, 2, 3, or 4", o.dory_loops);

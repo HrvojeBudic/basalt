@@ -21,6 +21,7 @@ Session::Session(Dory2Model& model) : m_(model) {}
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
     graphs_.clear();
+    draft_chain_graphs_.clear();
     for (void* p : dev_allocs_) cudaFree(p);
     dev_allocs_.clear();
     for (void* p : host_allocs_) cudaFreeHost(p);
@@ -216,6 +217,12 @@ bool Session::init(std::string& err) {
     pf_fp4_act_ = alloc_dev(prefill::fp4_dense::act_bytes(kPrefillChunk, (int64_t) max_pf_cols), err);
     pf_fp4_gs_ = static_cast<float*>(alloc_dev(C * 4, err));
 
+    // FlashDecoding Split-K scratch for decode/small verify windows (rows <= 4, hd == 128)
+    const size_t split_n = (size_t) 4 * (size_t) g.n_head * (size_t) kAttnSplits;
+    attn_split_m_ = static_cast<float*>(alloc_dev(split_n * 4, err));
+    attn_split_l_ = static_cast<float*>(alloc_dev(split_n * 4, err));
+    attn_split_acc_ = static_cast<float*>(alloc_dev(split_n * 128 * 4, err));
+
     // wgemm split-K workspace (single kRows=64 group)
     size_t pf = 0, tk = 0;
     m_.wgemm_ws_need(pf, tk);
@@ -229,7 +236,7 @@ bool Session::init(std::string& err) {
     draft_tok_d_ = static_cast<int32_t*>(alloc_dev(C * 4, err));
     draft_pos_d_ = static_cast<int32_t*>(alloc_dev(C * 4, err));
     draft_pick_d_ = static_cast<int32_t*>(alloc_dev(4, err));
-    draft_prob_d_ = static_cast<float*>(alloc_dev(4, err));
+    draft_prob_d_ = static_cast<float*>(alloc_dev((size_t) kMaxWindow * 4, err));
     draft_ids_h_ = static_cast<int32_t*>(alloc_host_pinned((size_t) kMaxWindow * 4, err));
     draft_conf_h_ = static_cast<float*>(alloc_host_pinned((size_t) kMaxWindow * 4, err));
 
